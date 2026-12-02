@@ -82,15 +82,15 @@ export async function call(env, path, options = {}) {
 // uploader: パスワード・削除キー付きの公開済みファイル(チャンク2つ)と、
 // アップロード中のファイルを1件ずつ用意する。
 export const FILE_ID = "12345678-1234-4123-8123-123456789abc";
-export const FILE_BYTES = new TextEncoder().encode("hello admin world");
+export const FILE_BYTES = Uint8Array.from({ length: 64 * 1024 + 11 }, (_, i) => i % 256);
 
 export function seedUploader(env) {
   const db = env.simple_uploader_db;
   db.exec(`INSERT INTO files (id, file_no, name, mime_type, size, comment, created_at, download_count, status, download_password_hash, delete_key_hash)
     VALUES ('${FILE_ID}', 1, 'test.txt', 'text/plain', ${FILE_BYTES.length}, 'テストファイル', 1795000000000, 3, 'ready', 'hash-pw', 'hash-dk')`);
   const stmt = db.sqlite.prepare("INSERT INTO file_chunks (file_id, chunk_index, data) VALUES (?, ?, ?)");
-  stmt.run(FILE_ID, 0, FILE_BYTES.slice(0, 6));
-  stmt.run(FILE_ID, 1, FILE_BYTES.slice(6));
+  stmt.run(FILE_ID, 0, FILE_BYTES.slice(0, 64 * 1024));
+  stmt.run(FILE_ID, 1, FILE_BYTES.slice(64 * 1024));
   db.exec(`INSERT INTO file_download_tokens (token_hash, file_id, expires_at) VALUES ('tok', '${FILE_ID}', 1999999999999)`);
   db.exec(`INSERT INTO files (id, file_no, name, mime_type, size, comment, created_at, status)
     VALUES ('99999999-9999-4999-8999-999999999999', 2, 'wip.bin', 'application/octet-stream', 10, '', 1795000001000, 'uploading')`);

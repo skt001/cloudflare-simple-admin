@@ -40,6 +40,64 @@ test("uploader 強制ダウンロード: アップロード中と存在しない
   assert.equal((await call(env, "/uploader/files/no-such-id/download")).status, 404);
 });
 
+test("uploader 強制ダウンロード: 欠損したファイルは 500", async () => {
+  const env = seededEnv();
+  env.simple_uploader_db.sqlite.prepare("DELETE FROM file_chunks WHERE file_id = ? AND chunk_index = 0").run(FILE_ID);
+  const response = await call(env, `/uploader/files/${FILE_ID}/download`);
+  assert.equal(response.status, 500);
+  assert.match(await response.text(), /不完全/);
+});
+
+test("uploader 強制ダウンロード: 100 MiB を無料枠のクエリ数内で分割取得する", async () => {
+  const env = seededEnv();
+  const db = env.simple_uploader_db;
+  const size = 100 * 1024 * 1024;
+  db.sqlite.prepare("UPDATE files SET size = ? WHERE id = ?").run(size, FILE_ID);
+  db.sqlite.prepare("DELETE FROM file_chunks WHERE file_id = ?").run(FILE_ID);
+  const insert = db.sqlite.prepare("INSERT INTO file_chunks (file_id, chunk_index, data) VALUES (?, ?, ?)");
+  const chunk = new Uint8Array(64 * 1024).fill(42);
+  for (let i = 0; i < size / chunk.length; i++) insert.run(FILE_ID, i, chunk);
+  const prepare = db.prepare.bind(db);
+  let queries = 0;
+  db.prepare = (sql) => {
+    assert.ok(++queries <= 50, "D1 query limit exceeded");
+    return prepare(sql);
+  };
+  const response = await call(env, `/uploader/files/${FILE_ID}/download`);
+  assert.equal(response.status, 200);
+  const reader = response.body.getReader();
+  let total = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    assert.equal(value.length, chunk.length);
+    assert.equal(value[0], 42);
+    assert.equal(value.at(-1), 42);
+    total += value.length;
+  }
+  assert.equal(total, size);
+  assert.ok(queries <= 50);
+});
+
+test("uploader 強制ダウンロード: 開始後にチャンクが消えた場合はストリームが失敗する", async () => {
+  const env = seededEnv();
+  const db = env.simple_uploader_db;
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    const statement = prepare(sql);
+    if (sql.includes("SELECT chunk_index, data FROM file_chunks")) {
+      const all = statement.all.bind(statement);
+      statement.all = async () => {
+        db.sqlite.prepare("DELETE FROM file_chunks WHERE file_id = ? AND chunk_index = 1").run(FILE_ID);
+        return all();
+      };
+    }
+    return statement;
+  };
+  const response = await call(env, `/uploader/files/${FILE_ID}/download`);
+  await assert.rejects(response.arrayBuffer(), /incomplete/);
+});
+
 test("uploader 強制削除: files の行とカスケード対象が消える", async () => {
   const env = seededEnv();
   const response = await call(env, `/uploader/files/${FILE_ID}/delete`, { method: "POST" });
@@ -76,12 +134,14 @@ test("2ch あぼーん: 1 番は対象外で変わらない", async () => {
 
 test("2ch 物理削除: 末尾なら posts と dat_lines の両方から消える", async () => {
   const env = seededEnv();
+  env.simple_2ch_db.exec("UPDATE thread SET modified_at = 0");
   const response = await call(env, "/2ch/posts/3/delete", { method: "POST" });
   assert.equal(response.status, 303);
   const db = env.simple_2ch_db.sqlite;
   assert.equal(db.prepare("SELECT COUNT(*) AS c FROM posts WHERE no = 3").get().c, 0);
   assert.equal(db.prepare("SELECT COUNT(*) AS c FROM dat_lines WHERE no = 3").get().c, 0);
   assert.deepEqual(db.prepare("SELECT no FROM posts ORDER BY no").all().map((r) => r.no), [1, 2]);
+  assert.ok(db.prepare("SELECT modified_at FROM thread").get().modified_at > 0);
 });
 
 test("2ch 物理削除: 末尾でない番号は拒否され、残る", async () => {
@@ -91,6 +151,21 @@ test("2ch 物理削除: 末尾でない番号は拒否され、残る", async ()
   const db = env.simple_2ch_db.sqlite;
   assert.equal(db.prepare("SELECT COUNT(*) AS c FROM posts WHERE no = 2").get().c, 1);
   assert.equal(db.prepare("SELECT COUNT(*) AS c FROM dat_lines WHERE no = 2").get().c, 1);
+});
+
+test("2ch 物理削除: 確認後に新しい投稿があれば欠番を作らない", async () => {
+  const env = seededEnv();
+  const db = env.simple_2ch_db;
+  const batch = db.batch.bind(db);
+  db.batch = async (statements) => {
+    db.exec("INSERT INTO posts VALUES (4, 'n', '', 'd', 'i', 'new', 0, 'web')");
+    return batch(statements);
+  };
+  const response = await call(env, "/2ch/posts/3/delete", { method: "POST" });
+  assert.equal(response.status, 303);
+  assert.match(decodeURIComponent(response.headers.get("Location")), /末尾ではない/);
+  assert.deepEqual(db.sqlite.prepare("SELECT no FROM posts ORDER BY no").all().map((row) => row.no), [1, 2, 3, 4]);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS c FROM dat_lines WHERE no = 3").get().c, 1);
 });
 
 test("ダッシュボード: 物理削除ボタンは末尾のレスにだけ出る", async () => {

@@ -16,6 +16,8 @@
 const HTML_TYPE = "text/html; charset=UTF-8";
 const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
 const LIST_LIMIT = 100;
+const UPLOAD_CHUNK_BYTES = 64 * 1024;
+const DOWNLOAD_CHUNKS_PER_QUERY = 64;
 
 function escapeHtml(value) {
   return String(value)
@@ -177,14 +179,44 @@ async function uploaderSummary(db) {
 async function forceDownload(db, id) {
   const file = await db.prepare("SELECT * FROM files WHERE id = ?").bind(id).first();
   if (!file || file.status !== "ready") return notFound();
-  const { results } = await db.prepare(
-    "SELECT data FROM file_chunks WHERE file_id = ? ORDER BY chunk_index",
-  ).bind(id).all();
-  const chunks = results.map((row) => (row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data)));
+  const chunkCount = Math.ceil(file.size / UPLOAD_CHUNK_BYTES);
+  const summary = await db.prepare(
+    `SELECT COUNT(*) AS chunk_count, COALESCE(SUM(length(data)), 0) AS total_bytes,
+       COALESCE(SUM(CASE WHEN chunk_index < 0 OR chunk_index >= ?
+         OR length(data) != MIN(?, ? - chunk_index * ?) THEN 1 ELSE 0 END), 0) AS invalid_chunks
+     FROM file_chunks WHERE file_id = ?`,
+  ).bind(chunkCount, UPLOAD_CHUNK_BYTES, file.size, UPLOAD_CHUNK_BYTES, id).first();
+  if (summary.chunk_count !== chunkCount || summary.total_bytes !== file.size || summary.invalid_chunks !== 0) {
+    console.error("Stored file chunks are incomplete:", id);
+    return new Response("保存データが不完全なため、ダウンロードできません。\n", {
+      status: 500,
+      headers: { "Content-Type": "text/plain; charset=UTF-8", "Cache-Control": "no-store" },
+    });
+  }
+  let nextIndex = 0;
   const stream = new ReadableStream({
-    start(controller) {
-      for (const chunk of chunks) controller.enqueue(chunk);
-      controller.close();
+    async pull(controller) {
+      try {
+        const { results } = await db.prepare(
+          `SELECT chunk_index, data FROM file_chunks
+           WHERE file_id = ? AND chunk_index >= ? ORDER BY chunk_index LIMIT ?`,
+        ).bind(id, nextIndex, DOWNLOAD_CHUNKS_PER_QUERY).all();
+        const expected = Math.min(DOWNLOAD_CHUNKS_PER_QUERY, chunkCount - nextIndex);
+        if (results.length !== expected) throw new Error("Stored file chunks are incomplete");
+        for (const row of results) {
+          const bytes = row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data);
+          const expectedBytes = Math.min(UPLOAD_CHUNK_BYTES, file.size - nextIndex * UPLOAD_CHUNK_BYTES);
+          if (row.chunk_index !== nextIndex || bytes.byteLength !== expectedBytes) {
+            throw new Error("Stored file chunks are incomplete");
+          }
+          controller.enqueue(bytes);
+          nextIndex++;
+        }
+        if (nextIndex === chunkCount) controller.close();
+      } catch (error) {
+        console.error("Forced download failed:", id, error);
+        controller.error(error);
+      }
     },
   });
   const fallback = file.name.replace(/[^\x20-\x7e]/g, "_").replaceAll('"', "_");
@@ -264,16 +296,13 @@ async function deletePost(db, no) {
   if (no === 1) {
     return redirectWithMessage("1 番は物理削除できません(消す場合は「1含めて初期化」を使ってください)");
   }
-  const max = await db.prepare("SELECT COALESCE(MAX(no), 0) AS m FROM posts").first();
-  if (no !== max.m) {
-    return redirectWithMessage(`${no} 番は末尾ではないため物理削除できません`);
-  }
-  // dat の出力は dat_lines を直接読むため、posts だけ消すと消した行が dat に残る。
-  // 物理削除では dat_lines の該当行も一緒に消す。
-  await db.batch([
-    db.prepare("DELETE FROM posts WHERE no = ?").bind(no),
-    db.prepare("DELETE FROM dat_lines WHERE no = ?").bind(no),
+  const [deleted] = await db.batch([
+    db.prepare("DELETE FROM posts WHERE no = ? AND no = (SELECT MAX(no) FROM posts)").bind(no),
+    db.prepare("DELETE FROM dat_lines WHERE no = ? AND NOT EXISTS (SELECT 1 FROM posts WHERE no = ?)").bind(no, no),
   ]);
+  if (deleted.meta.changes === 0) {
+    return redirectWithMessage(`${no} 番は末尾ではないか、存在しないため物理削除できません`);
+  }
   return redirectWithMessage(`${no} 番を物理削除しました`);
 }
 
