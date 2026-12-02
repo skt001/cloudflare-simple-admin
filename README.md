@@ -1,6 +1,7 @@
-# admin
+# cloudflare-simple-admin
 
-cloudflare-simple-uploader と cloudflare-simple-2ch のための GUI 管理 Worker です。
+[cloudflare-simple-uploader](https://github.com/skt001/cloudflare-simple-uploader) と
+[cloudflare-simple-2ch](https://github.com/skt001/cloudflare-simple-2ch) のための GUI 管理 Worker です。
 各アプリ本体には管理画面を持たせず、この Worker に集約します。
 
 ## 認証について
@@ -20,7 +21,7 @@ HTTP Basic 認証をかけています。
 - Basic 認証のため、ログアウトはできません。総当たりへのレート制限もありません
   (失敗は全件ログに残ります)
 
-## できる操作
+## 特徴
 
 - ダッシュボード: uploader のファイル一覧(最新100件)と 2ch のレス一覧(最新100件)
 - uploader
@@ -49,7 +50,15 @@ HTTP Basic 認証をかけています。
 前提: uploader と 2ch がデプロイ済みで、D1 データベース
 `simple-uploader-db` と `simple-2ch-db` が存在すること。
 
-まず設定ファイルをコピーし、アクセスログ用の D1 を作ります。作成の際、
+Node.js、npm、Cloudflare アカウントが必要です。リポジトリのルートで依存をインストールし、
+Wrangler にログインします。
+
+```sh
+npm install
+npx wrangler login
+```
+
+次に設定ファイルをコピーし、アクセスログ用の D1 を作ります。作成の際、
 Wrangler が `wrangler.jsonc` へ `d1_databases` を追記するので、提案を受け入れて
 ください(バインディング名は DB 名から生成される `simple_admin_db` で、
 コードはこの名前を使います)。その後、スキーマを適用します。
@@ -84,3 +93,7 @@ npm test
 
 テスト用のスキーマは test/schema/ にあり、各プロジェクトの実際のマイグレーションの
 コピーです(uploader: 0001〜0003、2ch: 0001〜0002)。
+
+## ライセンス
+
+[MIT License](./LICENSE)
