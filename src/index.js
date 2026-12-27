@@ -1,4 +1,4 @@
-// admin: cloudflare-simple-uploader と cloudflare-simple-2ch の管理用 Worker。
+// admin: cloudflare-simple-uploader と cloudflare-simple-2ch と kizuna と futaba の管理用 Worker。
 //
 // 認証は HTTP Basic 認証。ID はメールアドレスっぽい文字列なら何でもよく
 // (形の判定は cloudflare-simple-ai と同じく、HTML 仕様(WHATWG)の
@@ -12,6 +12,24 @@
 //   途中を消すと dat の行位置とレス番号がずれるため、対象を末尾に限る
 // 左右は独立に扱う。片方の database_id が間違っている(プレースホルダのまま等)場合、
 // その側は 500 にせず「未対応」と表示し、もう片方は使える状態に保つ。
+
+
+// kizuna の板論理は本体リポジトリの board-core.js のコピー(src/kizuna/)。
+// 管理操作だけは admin-ops.js としてこちらに置く。
+import {
+  BoardError as KizunaError,
+  ensureSchema as kizunaEnsureSchema,
+  getThreads as kizunaGetThreads,
+  listBoards as kizunaListBoards,
+} from "./kizuna/board-core.js";
+import { runAdminOp as kizunaRunAdminOp } from "./kizuna/admin-ops.js";
+import {
+  BoardError as FutabaError,
+  ensureSchema as futabaEnsureSchema,
+  listBoards as futabaListBoards,
+  readLog as futabaReadLog,
+} from "./futaba/board-core.js";
+import { runAdminOp as futabaRunAdminOp } from "./futaba/admin-ops.js";
 
 const HTML_TYPE = "text/html; charset=UTF-8";
 const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
@@ -373,12 +391,16 @@ async function dashboard(env, url) {
   const msg = url.searchParams.get("msg");
   const up = await uploaderSection(env.simple_uploader_db);
   const bbs = await chSection(env.simple_2ch_db);
+  const kizuna = await kizunaSection(env.kizuna_db);
+  const futaba = await futabaSection(env.futaba_db);
   const log = await accessLogSection(env.simple_admin_db);
   return page("admin", `
 <h1>admin</h1>
 ${msg ? `<p class="flash">${escapeHtml(msg)}</p>` : ""}
 ${up}
 ${bbs}
+${kizuna}
+${futaba}
 ${log}
 `);
 }
@@ -465,6 +487,120 @@ ${postRows}
 <form method="get" action="/2ch/reset/all"><button type="submit">1含めて初期化</button></form></p>`;
 }
 
+
+// ---------- kizuna ----------
+
+async function kizunaSection(db) {
+  if (!db) return `<h2>kizuna</h2>\n<p>未対応です(バインディング kizuna_db がありません)。</p>`;
+  let boards;
+  try {
+    boards = await kizunaListBoards({ DB: db });
+  } catch (error) {
+    if (!isDbUnavailable(error)) throw error;
+    return `<h2>kizuna</h2>
+<p>files / chunks 表がありません。database_id が kizuna のデータベースを指していることを確認してから初期化してください。</p>
+<form method="post" action="/kizuna/init"><button type="submit">kizuna の表を作成</button></form>`;
+  }
+  const sections = [];
+  for (const board of boards) {
+    const threads = await kizunaGetThreads({ DB: db }, board.bbs);
+    const rows = threads.map((t) => `<tr>
+      <td>${escapeHtml(t.key)}</td><td>${escapeHtml(t.subject)}</td><td>${t.rescount}</td>
+      <td><form method="post" action="/kizuna/${encodeURIComponent(board.bbs)}/archive/${encodeURIComponent(t.key)}" onsubmit="return confirm('このスレッドを倉庫へ移しますか？')"><button type="submit">倉庫</button></form>
+      <form method="post" action="/kizuna/${encodeURIComponent(board.bbs)}/delete-thread/${encodeURIComponent(t.key)}" onsubmit="return confirm('このスレッドを削除しますか？')"><button type="submit">削除</button></form></td>
+    </tr>`).join("\n");
+    sections.push(`<h3>${escapeHtml(board.title)} (${escapeHtml(board.bbs)})</h3>
+<table>
+<tr><th>key</th><th>タイトル</th><th>レス</th><th>操作</th></tr>
+${rows}
+</table>
+<form method="post" action="/kizuna/${encodeURIComponent(board.bbs)}/delete-posts">
+スレッドkey <input type="text" name="key" size="14">
+レス番号 <input type="text" name="numbers" size="14" placeholder="5,10-12">
+<button type="submit">レス削除</button>
+</form>
+<form method="post" action="/kizuna/${encodeURIComponent(board.bbs)}/restore" onsubmit="return confirm('subject.txt を dat 一覧から作り直しますか？')"><button type="submit">subject.txt 復帰</button></form>
+<form method="post" action="/kizuna/${encodeURIComponent(board.bbs)}/import">
+dat URL <input type="text" name="url" size="50">
+<label><input type="checkbox" name="firstOnly" value="1"> 1番のみ</label>
+<button type="submit">取り込み</button>
+</form>`);
+  }
+  return `<h2>kizuna</h2>
+${sections.join("\n")}
+<h3>板を作成</h3>
+<form method="post" action="/kizuna/boards">
+板名 <input type="text" name="bbs" size="16">
+タイトル <input type="text" name="title" size="30">
+<button type="submit">作成</button>
+</form>`;
+}
+
+function parseNumbers(text) {
+  const numbers = [];
+  for (const part of String(text ?? "").split(",")) {
+    const m = /^\s*(\d+)(?:-(\d+))?\s*$/.exec(part);
+    if (!m) continue;
+    const from = Number(m[1]);
+    const to = m[2] ? Number(m[2]) : from;
+    for (let n = from; n <= to; n++) numbers.push(n);
+  }
+  return numbers;
+}
+
+async function routeKizuna(db, request, path, method) {
+  const env = { DB: db };
+  try {
+    if (method === "POST" && path === "/kizuna/init") {
+      await kizunaEnsureSchema(env);
+      return redirectWithMessage("kizuna の表を作成しました");
+    }
+    if (method === "POST" && path === "/kizuna/boards") {
+      const form = await request.formData();
+      const r = await kizunaRunAdminOp(env, "createBoard", {
+        bbs: String(form.get("bbs") ?? ""),
+        title: String(form.get("title") ?? ""),
+      });
+      return redirectWithMessage(`板 ${r.bbs} を作成しました`);
+    }
+    const m = /^\/kizuna\/([^/]+)\/(archive|delete-thread)\/(\d+)$/.exec(path);
+    if (method === "POST" && m) {
+      const [, bbs, action, key] = m;
+      await kizunaRunAdminOp(env, action === "archive" ? "archiveThread" : "deleteThread",
+        { bbs: decodeURIComponent(bbs), key });
+      return redirectWithMessage(action === "archive" ? "倉庫へ移しました" : "スレッドを削除しました");
+    }
+    const m2 = /^\/kizuna\/([^/]+)\/(delete-posts|restore|import)$/.exec(path);
+    if (method === "POST" && m2) {
+      const bbs = decodeURIComponent(m2[1]);
+      if (m2[2] === "delete-posts") {
+        const form = await request.formData();
+        const r = await kizunaRunAdminOp(env, "deletePosts", {
+          bbs,
+          key: String(form.get("key") ?? ""),
+          numbers: parseNumbers(form.get("numbers")),
+        });
+        return redirectWithMessage(`レスを削除しました(${r.deleted.join(",")})`);
+      }
+      if (m2[2] === "restore") {
+        const r = await kizunaRunAdminOp(env, "restoreSubject", { bbs });
+        return redirectWithMessage(`subject.txt を復帰しました(${r.threads}スレッド)`);
+      }
+      const form = await request.formData();
+      const r = await kizunaRunAdminOp(env, "importThread", {
+        bbs,
+        url: String(form.get("url") ?? ""),
+        firstOnly: form.get("firstOnly") === "1",
+      });
+      return redirectWithMessage(`取り込みました(${r.key}、${r.rescount}レス)`);
+    }
+  } catch (error) {
+    if (error instanceof KizunaError) return redirectWithMessage(error.message);
+    throw error;
+  }
+  return notFound();
+}
+
 // ---------- POST の自オリジンチェック ----------
 
 // Basic 認証はブラウザがオリジン単位で自動送信するため、ログイン中に
@@ -488,6 +624,107 @@ function forbidden() {
     status: 403,
     headers: { "Content-Type": "text/plain; charset=UTF-8", "Cache-Control": "no-store" },
   });
+}
+
+// ---------- futaba ----------
+
+async function futabaSection(db) {
+  if (!db) return `<h2>futaba</h2>\n<p>未対応です(バインディング futaba_db がありません)。</p>`;
+  let boards;
+  try {
+    boards = await futabaListBoards({ DB: db });
+  } catch (error) {
+    if (!isDbUnavailable(error)) throw error;
+    return `<h2>futaba</h2>
+<p>files / chunks 表がありません。database_id が futaba のデータベースを指していることを確認してから初期化してください。</p>
+<form method="post" action="/futaba/init"><button type="submit">futaba の表を作成</button></form>`;
+  }
+  const sections = [];
+  for (const board of boards) {
+    const log = await futabaReadLog({ DB: db }, board.bbs);
+    const rows = log.slice(0, LIST_LIMIT).map((p) => `<tr>
+      <td>${p.no}</td><td>${escapeHtml(p.now)}</td><td>${escapeHtml(p.sub)}</td>
+      <td>${escapeHtml(p.name)}</td><td class="msg">${escapeHtml(p.com)}</td>
+      <td>${p.ext ? escapeHtml(p.tim + p.ext) : ""}</td>
+      <td><form method="post" action="/futaba/${encodeURIComponent(board.bbs)}/delete-posts" onsubmit="return confirm('${p.no} 番を削除しますか？')"><input type="hidden" name="numbers" value="${p.no}"><button type="submit">削除</button></form>
+      ${p.ext ? `<form method="post" action="/futaba/${encodeURIComponent(board.bbs)}/delete-posts" onsubmit="return confirm('${p.no} 番の画像だけ消しますか？')"><input type="hidden" name="numbers" value="${p.no}"><input type="hidden" name="onlyimg" value="on"><button type="submit">画像だけ</button></form>` : ""}</td>
+    </tr>`).join("\n");
+    sections.push(`<h3>${escapeHtml(board.title)} (${escapeHtml(board.bbs)})</h3>
+<p>記事 ${log.length} 件。最新 ${LIST_LIMIT} 件まで表示します。</p>
+<table>
+<tr><th>No.</th><th>投稿日</th><th>題名</th><th>投稿者</th><th>コメント</th><th>添付</th><th>操作</th></tr>
+${rows}
+</table>
+<form method="post" action="/futaba/${encodeURIComponent(board.bbs)}/rebuild"><button type="submit">静的HTMLを再生成</button></form>
+<h4>管理人投稿</h4>
+<form method="post" action="/futaba/${encodeURIComponent(board.bbs)}/admin-post">
+おなまえ <input type="text" name="name" size="20">
+題名 <input type="text" name="sub" size="30">
+レス先No. <input type="text" name="resto" size="8"><br>
+<textarea name="com" cols="60" rows="4"></textarea><br>
+<button type="submit">投稿</button>
+</form>`);
+  }
+  return `<h2>futaba</h2>
+${sections.join("\n")}
+<h3>板を作成</h3>
+<form method="post" action="/futaba/boards">
+板名 <input type="text" name="bbs" size="16">
+タイトル <input type="text" name="title" size="30">
+<button type="submit">作成</button>
+</form>`;
+}
+
+async function routeFutaba(db, request, path, method) {
+  const env = { DB: db };
+  try {
+    if (method === "POST" && path === "/futaba/init") {
+      await futabaEnsureSchema(env);
+      return redirectWithMessage("futaba の表を作成しました");
+    }
+    if (method === "POST" && path === "/futaba/boards") {
+      const form = await request.formData();
+      const r = await futabaRunAdminOp(env, "createBoard", {
+        bbs: String(form.get("bbs") ?? ""),
+        title: String(form.get("title") ?? ""),
+      });
+      return redirectWithMessage(`板 ${r.bbs} を作成しました`);
+    }
+    const m = /^\/futaba\/([^/]+)\/(delete-posts|rebuild|admin-post)$/.exec(path);
+    if (method === "POST" && m) {
+      const bbs = decodeURIComponent(m[1]);
+      if (m[2] === "rebuild") {
+        const r = await futabaRunAdminOp(env, "rebuild", { bbs });
+        return redirectWithMessage(`静的HTMLを再生成しました(${r.threads}スレッド)`);
+      }
+      const form = await request.formData();
+      if (m[2] === "delete-posts") {
+        const r = await futabaRunAdminOp(env, "deletePosts", {
+          bbs,
+          numbers: parseNumbers(form.get("numbers")),
+          onlyimg: form.get("onlyimg") === "on",
+        });
+        return redirectWithMessage(`削除しました(${r.deleted.join(",")})`);
+      }
+      const r = await futabaRunAdminOp(env, "adminPost", {
+        bbs,
+        resto: String(form.get("resto") ?? ""),
+        name: String(form.get("name") ?? ""),
+        sub: String(form.get("sub") ?? ""),
+        com: String(form.get("com") ?? ""),
+        email: "",
+        pwd: "",
+        textonly: true,
+        image: null,
+        ip: "",
+      });
+      return redirectWithMessage(`管理人投稿しました(No.${r.no})`);
+    }
+  } catch (error) {
+    if (error instanceof FutabaError) return redirectWithMessage(error.message);
+    throw error;
+  }
+  return notFound();
 }
 
 // ---------- ルーター ----------
@@ -543,6 +780,26 @@ async function route(request, env, url) {
       return await route2ch(env.simple_2ch_db, request, path, method);
     } catch (error) {
       if (isDbUnavailable(error)) return unavailablePage("2ch");
+      throw error;
+    }
+  }
+
+  if (path.startsWith("/futaba")) {
+    if (!env.futaba_db) return unavailablePage("futaba");
+    try {
+      return await routeFutaba(env.futaba_db, request, path, method);
+    } catch (error) {
+      if (isDbUnavailable(error)) return unavailablePage("futaba");
+      throw error;
+    }
+  }
+
+  if (path.startsWith("/kizuna")) {
+    if (!env.kizuna_db) return unavailablePage("kizuna");
+    try {
+      return await routeKizuna(env.kizuna_db, request, path, method);
+    } catch (error) {
+      if (isDbUnavailable(error)) return unavailablePage("kizuna");
       throw error;
     }
   }

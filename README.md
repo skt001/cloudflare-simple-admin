@@ -1,7 +1,8 @@
 # cloudflare-simple-admin
 
 [cloudflare-simple-uploader](https://github.com/skt001/cloudflare-simple-uploader) と
-[cloudflare-simple-2ch](https://github.com/skt001/cloudflare-simple-2ch) のための GUI 管理 Worker です。
+[cloudflare-simple-2ch](https://github.com/skt001/cloudflare-simple-2ch) と
+kizuna (絆板の Worker 版) のための GUI 管理 Worker です。
 各アプリ本体には管理画面を持たせず、この Worker に集約します。
 
 ## 認証について
@@ -43,13 +44,24 @@ HTTP Basic 認証をかけています。
   - 1含めて初期化: 全レスとスレッドを削除し、初期化前の状態に戻します(確認画面あり)
   - 1 番の作成: スレッドがないときだけダッシュボードにフォームが出ます。init.sql と同じく
     thread と 1 番(名無しさん / ID: Admin001)を作成します。日付は実行時点の JST です
+- kizuna
+  - 板の作成: ファイル一式(subject.txt / テンプレート / CSS / setting.json)を投入します
+  - レス削除: dat の該当行をあぼーんに書き換えます(1 番は対象外)
+  - 倉庫: スレッドを kako へ移し、subject.txt から外します
+  - スレッド削除: dat と subject.txt の行を消します
+  - subject.txt 復帰: dat 一覧から作り直します
+  - 取り込み: https の dat を取り込みます(1 番のみも可)
+  - 板の論理は本体の board-core.js のコピー(src/kizuna/)を使います。
+    本体側を変えたら kizuna-worker の scripts/sync-admin.mjs で再コピーしてください。
+    管理操作は D1 へ直接書くため、投稿と同時実行すると競合し得ます。
+    板が静かなときに実行してください
 - アクセスログ: ログイン試行の記録(日時・ID・成功/失敗・IP・パス・User-Agent)を
   ダッシュボードに表示します(最新100件)
 
 ## セットアップ
 
-前提: uploader と 2ch がデプロイ済みで、D1 データベース
-`simple-uploader-db` と `simple-2ch-db` が存在すること。2ch 側のマイグレーションは
+前提: uploader と 2ch と kizuna がデプロイ済みで、D1 データベース
+`simple-uploader-db` と `simple-2ch-db` と `kizuna` が存在すること。2ch 側のマイグレーションは
 最新まで適用してください。投稿削除時の更新時刻には `0003_posts_delete_modified.sql` が必要です。
 
 Node.js、npm、Cloudflare アカウントが必要です。リポジトリのルートで依存をインストールし、
@@ -72,13 +84,13 @@ npx wrangler d1 execute simple-admin-db --remote --file ./admin-db.sql
 npx wrangler d1 list   # 既存の2つのデータベースの id を確認する
 ```
 
-`wrangler.jsonc` の `d1_databases` に残っている2か所の `database_id` の
+`wrangler.jsonc` の `d1_databases` に残っている3か所の `database_id` の
 プレースホルダを、確認した id に置き換えます
-(`simple-uploader-db` と `simple-2ch-db` を取り違えないよう注意)。
+(データベースを取り違えないよう注意)。
 追記された `simple_admin_db` のエントリは実 ID 入りなので、そのまま使います。
 
-片方しか使わない、または片方の id が間違っている場合、その側はダッシュボードで
-「未対応」と表示され、その側の操作は 503 になります。もう片方はそのまま使えます。
+使わないものがある、または id が間違っている場合、その側はダッシュボードで
+「未対応」と表示され、その側の操作は 503 になります。他はそのまま使えます。
 
 最後に、パスワードのシークレットを設定してデプロイします。
 

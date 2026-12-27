@@ -10,9 +10,15 @@
 			"database_id": "<wrangler d1 list で確認した id>"
 		},
 		{
+			"binding": "kizuna_db",
+			"database_name": "kizuna",
+			"database_id": "<wrangler d1 list で確認した id>"
+		},
+		{
 			"binding": "simple_2ch_db",
 			"database_name": "simple-2ch-db",
 			"database_id": "<wrangler d1 list で確認した id>"
-		}
+		},
+		{ "binding": "futaba_db", "database_name": "futaba", "database_id": "<wrangler d1 list で確認した id>" }
 	]
 }

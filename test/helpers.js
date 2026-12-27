@@ -61,6 +61,7 @@ export function makeEnv() {
     simple_uploader_db: new FakeD1("uploader.sql"),
     simple_2ch_db: new FakeD1("2ch.sql"),
     simple_admin_db: new FakeD1("admin.sql"),
+    kizuna_db: new FakeD1("kizuna.sql"),
     ADMIN_PASSWORD: TEST_PASSWORD,
   };
 }
